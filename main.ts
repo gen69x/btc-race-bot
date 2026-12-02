@@ -1,100 +1,78 @@
-// Baseline: cross-sectional momentum. It holds the top n symbols by trailing 24-bar return and
-// rebalances every 24 bars, long only, with no fitted parameter: the lookback and the period are 24
-// bars, n = min(MOMENTUM_TOP_N = 3, caps.max_open_positions, caps.max_orders_per_bar), the rest comes
-// from hello. Holding fewer than half the universe is what makes it rotate: with n at the caps alone
-// (10 positions over solana-bars-1h-01's 7 assets) it bought all 7 a day late and held them, a
-// late buy-and-hold (#1218).
+// BTC race bot: dip-buy with take-profit / trailing-stop exits.
 //
-//   - Return: a symbol's latest close now against its latest close as of 24 batches back (compared
-//     exactly, cross-multiplied); a symbol without both is not ranked. Ties go to code-unit order.
-//   - Rebalance bars: batch 24, 48, 72, ... (the first one with 24 bars of history); with a warm-up
-//     (hello.warmup_bars, N) the first is batch max(24, N), the first it can trade on with that
-//     history (the warm-up's bars count), then every 24 after it. The target is the
-//     top n ranked symbols. It sells the whole position of every held symbol outside the target, and
-//     buys the target symbols it does not hold. A sell's proceeds land at the next open and never fund
-//     a buy of the same reply, so when it sold anything it sends the buys on the next batch, with the
-//     proceeds in cash; otherwise on the rebalance bar itself.
-//   - Buys: the cash split evenly over the symbols coming in (no more of them than n less the symbols
-//     held, so it never holds more than n and a rebalance's sells fit one reply), each capped by
-//     caps.max_weight_bps of equity; below fees.min_notional_quote_units it buys nothing. Kept
-//     positions are never resized.
-//   - Slippage is left wide open (MAX_SLIPPAGE_BPS = 10_000). An order the market refuses is retried
-//     at the next rebalance if the symbol is still in the target.
+// Strategy: ride the trend. When cbBTC's close is at or below the lowest close of the previous
+// 71 bars (a dip), buy the full position. While held, sell the whole position at +5% above the
+// entry close (take profit) or -10% below it (trailing stop). Otherwise hold to the end of the
+// window and let the replay flatten.
 //
-// Laid out like an entrant's repository: the grader runs `node /bot/main.ts` with this directory
-// mounted at /bot; vendor/makefun-bars.ts is a byte-identical copy of bars/sdk/makefun-bars.ts
-// (tests/unit/baselines.test.ts keeps it so).
+// Long only, no leverage, cash never below zero, one open position.
 
 import { BPS, runBars, type BarsState, type BuyInput, type OrderInput } from './vendor/makefun-bars.ts';
 
-const LOOKBACK_BARS = 24;
-/** The most symbols it holds: fewer than half the universe (7 in solana-bars-1h-01), so it rotates. */
-const MOMENTUM_TOP_N = 3;
-const MAX_SLIPPAGE_BPS = 10_000;
+const ENTER_LOOKBACK = 72;
+const TAKE_BPS = 500;
+const TRAIL_BPS = 1000;
 
-/** Each universe symbol's latest close as of every batch so far (null before its first bar), by seq. */
-const history = new Map<string, (bigint | null)[]>();
-/** The next rebalance bar; set from hello: max(LOOKBACK_BARS, the warm-up's batches). */
-let nextRebalance = LOOKBACK_BARS;
-/** The symbols to buy on this batch, chosen on the rebalance bar before it (whose sells have now filled). */
-let entering: string[] | null = null;
+const closes = new Map<string, (bigint | null)[]>();
+let entryRef = 0n;
 
-/** How many symbols it holds at most: n, MOMENTUM_TOP_N unless a cap is tighter. */
-const slots = (state: BarsState) => Math.min(MOMENTUM_TOP_N, state.hello.caps.max_open_positions, state.hello.caps.max_orders_per_bar);
-
-/** The top n symbols by trailing return as of batch `seq`, best first. */
-function target(state: BarsState, seq: number): string[] {
-  const ranked: { symbol: string; now: bigint; then: bigint }[] = [];
-  for (const { symbol } of state.hello.symbols) {
-    const closes = history.get(symbol)!;
-    const now = closes[seq];
-    const then = closes[seq - LOOKBACK_BARS];
-    if (now !== null && now !== undefined && then !== null && then !== undefined) ranked.push({ symbol, now, then });
+function rollingDip(symbol: string): bigint | null {
+  const hist = closes.get(symbol) ?? [];
+  const prev = hist.slice(0, hist.length - 1);
+  if (prev.length < ENTER_LOOKBACK - 1) return null;
+  let lo: bigint | null = null;
+  for (const c of prev) {
+    if (c === null) continue;
+    if (lo === null || c < lo) lo = c;
   }
-  // now_a / then_a > now_b / then_b, exactly; Array.prototype.sort is stable, so ties keep universe order.
-  ranked.sort((a, b) => {
-    const l = a.now * b.then;
-    const r = b.now * a.then;
-    return l > r ? -1 : l < r ? 1 : 0;
-  });
-  return ranked.slice(0, slots(state)).map((x) => x.symbol);
+  return lo;
 }
 
-function buys(state: BarsState, symbols: readonly string[]): BuyInput[] {
-  const { caps, fees } = state.hello;
-  const room = slots(state) - state.positions.size;
-  const coming = symbols.filter((s) => !state.positions.has(s) && state.close(s) !== null).slice(0, room > 0 ? room : 0);
-  if (coming.length === 0) return [];
-  const even = state.cash / BigInt(coming.length);
-  const byWeight = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
-  const slice = even < byWeight ? even : byWeight;
-  if (slice === 0n || slice < BigInt(fees.min_notional_quote_units)) return [];
-  return coming.map((symbol) => ({ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS }));
+function buyNotional(state: BarsState): bigint {
+  const byWeight = (BigInt(state.hello.caps.max_weight_bps) * state.equity) / BPS;
+  const slice = state.cash < byWeight ? state.cash : byWeight;
+  if (slice <= 0n) return 0n;
+  if (slice < BigInt(state.hello.fees.min_notional_quote_units)) return 0n;
+  return slice;
 }
 
 await runBars({
   onHello(state) {
-    nextRebalance = Math.max(LOOKBACK_BARS, state.warmupBars);
+    closes.clear();
+    for (const { symbol } of state.hello.symbols) closes.set(symbol, []);
   },
   onBatch(state, batch) {
+    const orders: OrderInput[] = [];
     for (const { symbol } of state.hello.symbols) {
-      const closes = history.get(symbol) ?? [];
-      closes.push(state.close(symbol));
-      history.set(symbol, closes);
+      const c = state.close(symbol);
+      const hist = closes.get(symbol) ?? [];
+      hist.push(c);
+      closes.set(symbol, hist);
     }
-    if (entering !== null) {
-      const orders = buys(state, entering);
-      entering = null;
-      return orders;
+    for (const { symbol } of state.hello.symbols) {
+      const closeNow = state.close(symbol);
+      const pos = state.positions.get(symbol);
+      if (pos !== undefined) {
+        const stopPx = (entryRef * (10000n - BigInt(TRAIL_BPS))) / 10000n;
+        const takePx = (entryRef * (10000n + BigInt(TAKE_BPS))) / 10000n;
+        const stopNum = Number(stopPx);
+        const takeNum = Number(takePx);
+        if (closeNow !== null && Number(closeNow) <= stopNum) {
+          orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: 10000 });
+        } else if (closeNow !== null && Number(closeNow) >= takeNum) {
+          orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: 10000 });
+        }
+        continue;
+      }
+      const lo = rollingDip(symbol);
+      if (lo !== null && closeNow !== null && closeNow <= lo) {
+        const notional = buyNotional(state);
+        if (notional > 0n) {
+          entryRef = closeNow;
+          orders.push({ side: 'buy', symbol, notional_quote_units: notional, max_slippage_bps: 10000 });
+        }
+      }
     }
-    if (batch.seq < nextRebalance) return [];
-    nextRebalance = batch.seq + LOOKBACK_BARS;
-    const want = target(state, batch.seq);
-    const sells: OrderInput[] = [...state.positions]
-      .filter(([symbol]) => !want.includes(symbol))
-      .map(([symbol, p]) => ({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }));
-    if (sells.length === 0) return buys(state, want);
-    entering = want;
-    return sells;
+    return orders;
   },
 });
